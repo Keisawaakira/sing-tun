@@ -5,8 +5,6 @@ import (
 	"errors"
 	"net"
 	"net/netip"
-	"strings"
-	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -68,113 +66,6 @@ type Session struct {
 	DestinationAddress netip.Addr
 	SourcePort         uint16
 	DestinationPort    uint16
-}
-
-type responseTrackingTCPConn struct {
-	net.Conn
-	startedAt     time.Time
-	localAddr     string
-	remoteAddr    string
-	readBytes     int64
-	writeBytes    int64
-	lastReadNano  int64
-	lastWriteNano int64
-	errMu         sync.Mutex
-	lastReadErr   string
-	lastWriteErr  string
-}
-
-type responseTrackingSnapshot struct {
-	startedAt    time.Time
-	duration     time.Duration
-	localAddr    string
-	remoteAddr   string
-	readBytes    int64
-	writeBytes   int64
-	lastReadAt   time.Time
-	lastWriteAt  time.Time
-	lastReadErr  string
-	lastWriteErr string
-}
-
-func newResponseTrackingTCPConn(conn net.Conn) *responseTrackingTCPConn {
-	return &responseTrackingTCPConn{
-		Conn:       conn,
-		startedAt:  time.Now(),
-		localAddr:  tcpBridgeAddrString(conn.LocalAddr()),
-		remoteAddr: tcpBridgeAddrString(conn.RemoteAddr()),
-	}
-}
-
-func (c *responseTrackingTCPConn) Read(p []byte) (int, error) {
-	n, err := c.Conn.Read(p)
-	if n > 0 {
-		atomic.AddInt64(&c.readBytes, int64(n))
-		atomic.StoreInt64(&c.lastReadNano, time.Now().UnixNano())
-	}
-	if err != nil {
-		c.setLastReadErr(err)
-	}
-	return n, err
-}
-
-func (c *responseTrackingTCPConn) Write(p []byte) (int, error) {
-	n, err := c.Conn.Write(p)
-	if n > 0 {
-		atomic.AddInt64(&c.writeBytes, int64(n))
-		atomic.StoreInt64(&c.lastWriteNano, time.Now().UnixNano())
-	}
-	if err != nil {
-		c.setLastWriteErr(err)
-	}
-	return n, err
-}
-
-func (c *responseTrackingTCPConn) CloseWrite() error {
-	if writeCloser, ok := c.Conn.(interface{ CloseWrite() error }); ok {
-		return writeCloser.CloseWrite()
-	}
-	return c.Conn.Close()
-}
-
-func (c *responseTrackingTCPConn) CloseRead() error {
-	if readCloser, ok := c.Conn.(interface{ CloseRead() error }); ok {
-		return readCloser.CloseRead()
-	}
-	return c.Conn.Close()
-}
-
-func (c *responseTrackingTCPConn) Snapshot() responseTrackingSnapshot {
-	lastReadNano := atomic.LoadInt64(&c.lastReadNano)
-	lastWriteNano := atomic.LoadInt64(&c.lastWriteNano)
-	c.errMu.Lock()
-	lastReadErr := c.lastReadErr
-	lastWriteErr := c.lastWriteErr
-	c.errMu.Unlock()
-	return responseTrackingSnapshot{
-		startedAt:    c.startedAt,
-		duration:     time.Since(c.startedAt),
-		localAddr:    c.localAddr,
-		remoteAddr:   c.remoteAddr,
-		readBytes:    atomic.LoadInt64(&c.readBytes),
-		writeBytes:   atomic.LoadInt64(&c.writeBytes),
-		lastReadAt:   tcpBridgeTimeFromUnixNano(lastReadNano),
-		lastWriteAt:  tcpBridgeTimeFromUnixNano(lastWriteNano),
-		lastReadErr:  lastReadErr,
-		lastWriteErr: lastWriteErr,
-	}
-}
-
-func (c *responseTrackingTCPConn) setLastReadErr(err error) {
-	c.errMu.Lock()
-	c.lastReadErr = err.Error()
-	c.errMu.Unlock()
-}
-
-func (c *responseTrackingTCPConn) setLastWriteErr(err error) {
-	c.errMu.Lock()
-	c.lastWriteErr = err.Error()
-	c.errMu.Unlock()
 }
 
 func NewSystem(options StackOptions) (Stack, error) {
@@ -498,129 +389,22 @@ func (s *System) acceptLoop(listener net.Listener, tcpNat *TCPNat) {
 		connPort := M.SocksaddrFromNet(conn.RemoteAddr()).Port
 		session := tcpNat.LookupBack(connPort)
 		if session == nil {
-			s.logTCPBridgeAcceptMissing(tcpNat, connPort, conn)
 			_ = conn.Close()
 			continue
 		}
-		go func(conn net.Conn, connPort uint16, source netip.AddrPort, destination netip.AddrPort) {
-			trackedConn := newResponseTrackingTCPConn(conn)
+		go func(conn net.Conn, source netip.AddrPort, destination netip.AddrPort) {
 			metadata := M.Metadata{
 				Source:      M.SocksaddrFromNetIP(source),
 				Destination: M.SocksaddrFromNetIP(destination),
 			}
-			handlerErr := s.handler.NewConnection(s.ctx, trackedConn, metadata)
-			connSnapshot := trackedConn.Snapshot()
-			natSnapshot := tcpNat.Snapshot(connPort)
-			s.logTCPBridgeDone(tcpNat, connPort, source, destination, connSnapshot, natSnapshot, handlerErr)
-			// Close with RST (upstream semantics): the NAT session stays alive
-			// until idle timeout, so the RST is rewritten back to the app and
-			// tears the app-side connection down immediately instead of
-			// leaving it to drain against a dead socket.
+			_ = s.handler.NewConnection(s.ctx, conn, metadata)
+			// Close with RST (upstream semantics) so the app tears down immediately.
 			if tcpConn, isTCPConn := conn.(*net.TCPConn); isTCPConn {
 				_ = tcpConn.SetLinger(0)
 			}
-			_ = trackedConn.Close()
-		}(conn, connPort, session.Source, session.Destination)
+			_ = conn.Close()
+		}(conn, session.Source, session.Destination)
 	}
-}
-
-func (s *System) logTCPBridgeAcceptMissing(tcpNat *TCPNat, connPort uint16, conn net.Conn) {
-	active := 0
-	state := "unknown"
-	if tcpNat != nil {
-		active = tcpNat.Stats()
-		state = tcpNat.State(connPort)
-	}
-	s.logger.Warn(
-		"[TCPLocal] bridge-accept-missing nat_port=", connPort,
-		" state=", state,
-		" active=", active,
-		" local=", tcpBridgeAddrString(conn.LocalAddr()),
-		" remote=", tcpBridgeAddrString(conn.RemoteAddr()),
-	)
-}
-
-func (s *System) logTCPBridgeDone(tcpNat *TCPNat, natPort uint16, source netip.AddrPort, destination netip.AddrPort, connSnapshot responseTrackingSnapshot, natSnapshot TCPSessionSnapshot, handlerErr error) {
-	if !shouldLogTCPBridgeDone(connSnapshot, handlerErr) {
-		return
-	}
-	active := 0
-	if tcpNat != nil {
-		active = tcpNat.Stats()
-	}
-	s.logger.Warn(
-		"[TCPLocal] bridge-done nat_port=", natPort,
-		" state=", natSnapshot.State,
-		" duration=", connSnapshot.duration.Round(time.Millisecond),
-		" read_bytes=", connSnapshot.readBytes,
-		" write_bytes=", connSnapshot.writeBytes,
-		" last_read_at=", tcpBridgeTimeString(connSnapshot.lastReadAt),
-		" last_read_since_start=", tcpBridgeSinceStart(connSnapshot.startedAt, connSnapshot.lastReadAt).Round(time.Millisecond),
-		" last_write_at=", tcpBridgeTimeString(connSnapshot.lastWriteAt),
-		" last_write_since_start=", tcpBridgeSinceStart(connSnapshot.startedAt, connSnapshot.lastWriteAt).Round(time.Millisecond),
-		" read_err=", connSnapshot.lastReadErr,
-		" write_err=", connSnapshot.lastWriteErr,
-		" handler_err=", handlerErr,
-		" last_active=", natSnapshot.LastActive,
-		" age=", natSnapshot.Age.Round(time.Millisecond),
-		" activity_seq=", natSnapshot.ActivitySeq,
-		" active=", active,
-		" src=", source,
-		" dst=", destination,
-		" local=", connSnapshot.localAddr,
-		" remote=", connSnapshot.remoteAddr,
-	)
-}
-
-func shouldLogTCPBridgeDone(connSnapshot responseTrackingSnapshot, handlerErr error) bool {
-	if handlerErr != nil {
-		return true
-	}
-	return tcpBridgeHardError(connSnapshot.lastReadErr) || tcpBridgeHardError(connSnapshot.lastWriteErr)
-}
-
-func tcpBridgeHardError(message string) bool {
-	if message == "" {
-		return false
-	}
-	message = strings.ToLower(message)
-	if message == "eof" || strings.Contains(message, "use of closed network connection") || strings.Contains(message, "closed pipe") {
-		return false
-	}
-	return strings.Contains(message, "connection attempt failed") ||
-		strings.Contains(message, "forcibly closed") ||
-		strings.Contains(message, "connection reset") ||
-		strings.Contains(message, "i/o timeout") ||
-		strings.Contains(message, "broken pipe") ||
-		strings.Contains(message, "failed")
-}
-
-func tcpBridgeTimeFromUnixNano(nano int64) time.Time {
-	if nano == 0 {
-		return time.Time{}
-	}
-	return time.Unix(0, nano)
-}
-
-func tcpBridgeTimeString(t time.Time) string {
-	if t.IsZero() {
-		return ""
-	}
-	return t.Format(time.RFC3339Nano)
-}
-
-func tcpBridgeSinceStart(startedAt time.Time, at time.Time) time.Duration {
-	if startedAt.IsZero() || at.IsZero() {
-		return 0
-	}
-	return at.Sub(startedAt)
-}
-
-func tcpBridgeAddrString(addr net.Addr) string {
-	if addr == nil {
-		return ""
-	}
-	return addr.String()
 }
 
 func (s *System) processIPv4(ipHdr header.IPv4) (writeBack bool, err error) {
@@ -675,7 +459,7 @@ func (s *System) processIPv4TCP(ipHdr header.IPv4, tcpHdr header.TCP) (bool, err
 	} else if source.Addr() == s.inet4Address && source.Port() == s.tcpPort {
 		session := s.tcpNat4.LookupBack(destination.Port())
 		if session == nil {
-			s.logLookupBackMiss(s.tcpNat4, "ipv4", destination.Port())
+			s.logLookupBackMiss("ipv4", destination.Port())
 			return false, nil
 		}
 		rewriteIPv4TCP(ipHdr, tcpHdr, s.txChecksumOffload,
@@ -695,7 +479,7 @@ func (s *System) processIPv4TCP(ipHdr header.IPv4, tcpHdr header.TCP) (bool, err
 		if !loopback {
 			natPort, err := s.tcpNat4.Lookup(source, destination)
 			if err != nil {
-				s.logNatPortExhausted(s.tcpNat4, "ipv4", source, destination)
+				s.logNatPortExhausted("ipv4", source, destination)
 				return false, s.resetIPv4TCP(ipHdr, tcpHdr)
 			}
 			rewriteIPv4TCP(ipHdr, tcpHdr, s.txChecksumOffload,
@@ -762,7 +546,7 @@ func (s *System) processIPv6TCP(ipHdr header.IPv6, tcpHdr header.TCP) (bool, err
 	} else if source.Addr() == s.inet6Address && source.Port() == s.tcpPort6 {
 		session := s.tcpNat6.LookupBack(destination.Port())
 		if session == nil {
-			s.logLookupBackMiss(s.tcpNat6, "ipv6", destination.Port())
+			s.logLookupBackMiss("ipv6", destination.Port())
 			return false, nil
 		}
 		rewriteIPv6TCP(ipHdr, tcpHdr, s.txChecksumOffload,
@@ -782,7 +566,7 @@ func (s *System) processIPv6TCP(ipHdr header.IPv6, tcpHdr header.TCP) (bool, err
 		if !loopback {
 			natPort, err := s.tcpNat6.Lookup(source, destination)
 			if err != nil {
-				s.logNatPortExhausted(s.tcpNat6, "ipv6", source, destination)
+				s.logNatPortExhausted("ipv6", source, destination)
 				return false, s.resetIPv6TCP(ipHdr, tcpHdr)
 			}
 			rewriteIPv6TCP(ipHdr, tcpHdr, s.txChecksumOffload,
@@ -796,43 +580,32 @@ func (s *System) processIPv6TCP(ipHdr header.IPv6, tcpHdr header.TCP) (bool, err
 // logLookupBackMiss records reply-direction packets dropped because the NAT
 // no longer knows the port. Every dropped packet counts; log lines are
 // rate-limited to one per second to survive storms.
-func (s *System) logLookupBackMiss(tcpNat *TCPNat, family string, natPort uint16) {
+func (s *System) logLookupBackMiss(family string, natPort uint16) {
 	misses := s.lookupBackMisses.Add(1)
 	now := time.Now().UnixNano()
 	last := s.lastLookupBackMissLog.Load()
 	if now-last < int64(time.Second) || !s.lastLookupBackMissLog.CompareAndSwap(last, now) {
 		return
 	}
-	active := 0
-	if tcpNat != nil {
-		active = tcpNat.Stats()
-	}
 	s.logger.Warn(
 		"[TCPLocal] bridge-lookup-miss family=", family,
 		" nat_port=", natPort,
 		" total_misses=", misses,
-		" active=", active,
 	)
 }
 
 // logNatPortExhausted records forward-direction packets rejected because every
-// NAT port is occupied by a live session. This should never happen in normal
-// operation; if it fires, sessions are leaking or genuinely exceed ~55k.
-func (s *System) logNatPortExhausted(tcpNat *TCPNat, family string, source netip.AddrPort, destination netip.AddrPort) {
+// NAT port is occupied by a live session.
+func (s *System) logNatPortExhausted(family string, source netip.AddrPort, destination netip.AddrPort) {
 	drops := s.natExhaustedDrops.Add(1)
 	now := time.Now().UnixNano()
 	last := s.lastNatExhaustedLog.Load()
 	if now-last < int64(time.Second) || !s.lastNatExhaustedLog.CompareAndSwap(last, now) {
 		return
 	}
-	active := 0
-	if tcpNat != nil {
-		active = tcpNat.Stats()
-	}
 	s.logger.Error(
 		"[TCPLocal] nat-port-exhausted family=", family,
 		" total_drops=", drops,
-		" active=", active,
 		" src=", source,
 		" dst=", destination,
 	)

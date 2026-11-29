@@ -93,51 +93,22 @@ func (m *Mixed) tunLoop() {
 }
 
 func (m *Mixed) wintunLoop(winTun WinTun) {
-	batchTun, _ := winTun.(WinTunBatch)
 	for {
-		err := winTun.ReadFunc(func(packet []byte) {
-			if len(packet) < header.IPv4MinimumSize {
-				return
-			}
-			if m.processPacket(packet) {
-				_, werr := winTun.Write(packet)
-				if werr != nil {
-					m.logger.Trace(E.Cause(werr, "write packet"))
-				}
-			}
-		})
+		packet, release, err := winTun.ReadPacket()
 		if err != nil {
-			if !E.IsClosed(err) {
-				m.logger.Error(E.Cause(err, "wintun read loop exited"))
-			}
 			return
 		}
-		if batchTun == nil {
+		if len(packet) < header.IPv4MinimumSize {
+			release()
 			continue
 		}
-		for {
-			packet, release, ok, err := batchTun.TryReadPacket()
+		if m.processPacket(packet) {
+			_, err = winTun.Write(packet)
 			if err != nil {
-				if !E.IsClosed(err) {
-					m.logger.Error(E.Cause(err, "wintun batch read loop exited"))
-				}
-				return
+				m.logger.Trace(E.Cause(err, "write packet"))
 			}
-			if !ok {
-				break
-			}
-			if len(packet) < header.IPv4MinimumSize {
-				release()
-				continue
-			}
-			if m.processPacket(packet) {
-				_, err = winTun.Write(packet)
-				if err != nil {
-					m.logger.Trace(E.Cause(err, "write packet"))
-				}
-			}
-			release()
 		}
+		release()
 	}
 }
 

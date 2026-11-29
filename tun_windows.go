@@ -73,8 +73,7 @@ func New(options Options) (WinTun, error) {
 	nativeTun.readWait = session.ReadWaitEvent()
 	err = nativeTun.configure()
 	if err != nil {
-		session.End()
-		adapter.Close()
+		_ = nativeTun.Close()
 		return nil, err
 	}
 	return nativeTun, nil
