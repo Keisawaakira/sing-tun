@@ -49,11 +49,11 @@ type Tun interface {
 type WinTun interface {
 	Tun
 	ReadPacket() ([]byte, func(), error)
-	ReadFunc(block func(b []byte)) error
 }
 
 type WinTunBatch interface {
 	WinTun
+	ReadFunc(block func(b []byte)) error
 	TryReadPacket() ([]byte, func(), bool, error)
 }
 
